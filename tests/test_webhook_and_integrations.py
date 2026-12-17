@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import httpx
@@ -581,3 +582,68 @@ def test_delivery_dry_run_makes_zero_outbound_http_calls() -> None:
     assert body["delivery"]["airtable"]["status"] == "dry_run"
     assert body["delivery"]["slack"]["status"] == "dry_run"
     assert llm.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "http_error", "request_error", "status_exception", "unexpected_error"]
+)
+def test_slack_webhook_credentials_never_reach_logs_or_error_response(
+    outcome: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fictional credentials only; every outbound request uses MockTransport.
+    webhook_url = "https://hooks.slack.test/services/TEST_TEAM/TEST_CHANNEL/test-token"
+    token_path = webhook_url.split("/services/", 1)[1]
+    for name in ("httpx", "httpcore"):
+        # Start at INFO to ensure app initialization installs the production policy.
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.INFO)
+    caplog.set_level(logging.INFO)
+
+    def slack_handler(request: httpx.Request) -> httpx.Response:
+        if outcome == "request_error":
+            raise httpx.ConnectError(f"Connection failed for {webhook_url}", request=request)
+        if outcome == "status_exception":
+            response = httpx.Response(403, request=request)
+            raise httpx.HTTPStatusError(
+                f"Forbidden: {webhook_url}", request=request, response=response
+            )
+        if outcome == "http_error":
+            return httpx.Response(503, text=f"Failed request: {webhook_url}")
+        return httpx.Response(200, text="ok")
+
+    settings = Settings(slack_webhook_url=webhook_url)
+    with httpx.Client(transport=httpx.MockTransport(slack_handler)) as http_client:
+        notifier = SlackNotifier.from_settings(settings, http_client=http_client)
+        if outcome == "unexpected_error":
+            def fail_notify(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError(f"Unexpected failure for {webhook_url}")
+            monkeypatch.setattr(notifier, "notify", fail_notify)
+        with _build_test_client(
+            settings=settings,
+            llm_client=ScriptedLLMClient([_make_full_project_result()]),
+            airtable_client=AirtableClient.from_settings(settings),
+            slack_notifier=notifier,
+        ) as client:
+            response = client.post(
+                "/webhooks/lead",
+                json={
+                    "name": "Mara Bennett",
+                    "email": "mara@riverbendroasters.com",
+                    "message": "Looking to redesign our website this spring.",
+                },
+            )
+
+    assert response.status_code == 200
+    delivery = response.json()["delivery"]["slack"]
+    assert delivery["status"] == ("sent" if outcome == "success" else "error")
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+    logged = caplog.text
+    leaked = any(part in logged or part in response.text for part in (webhook_url, token_path))
+    assert not leaked, "Slack webhook credential must not reach logs or responses"
+    if outcome != "success":
+        assert "Slack delivery failed" in logged
+        assert all(record.exc_info is None for record in caplog.records)
+    if outcome == "http_error":
+        assert "status=503" in logged
+    if outcome == "status_exception":
+        assert "status=403" in logged

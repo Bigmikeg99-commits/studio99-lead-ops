@@ -258,12 +258,19 @@ class SlackNotifier:
                 with httpx.Client(timeout=self.timeout_seconds) as client:
                     response = client.post(self.webhook_url, json=payload)
         except httpx.HTTPError as exc:
-            raise SlackError(f"Slack network error: {exc}") from exc
+            # HTTPX exception messages/chains may include the credential-bearing URL.
+            status_code = (
+                exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            )
+            raise SlackError(
+                f"Slack request failed ({type(exc).__name__}).",
+                status_code=status_code,
+            ) from None
 
         if response.status_code >= 400:
-            snippet = response.text[:300]
+            # Do not include response bodies: upstream errors may echo request URLs.
             raise SlackError(
-                f"Slack HTTP {response.status_code}: {snippet}",
+                f"Slack HTTP {response.status_code}.",
                 status_code=response.status_code,
             )
 

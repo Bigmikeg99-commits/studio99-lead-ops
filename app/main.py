@@ -104,6 +104,10 @@ def verify_webhook_secret(
 
 def create_app() -> FastAPI:
     """Create and configure the Studio 99 lead triage FastAPI application."""
+    # HTTP clients log full request URLs at INFO; Slack URLs contain credentials.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     application = FastAPI(
         title="studio99-lead-ops",
         version="0.4.0",
@@ -195,10 +199,20 @@ def create_app() -> FastAPI:
         try:
             slack_delivery = slack.notify(lead, output)
         except Exception as exc:
-            logger.exception("Slack delivery failed for key=%s", lead.idempotency_key[:12])
+            # Exception text and traceback chains can contain the webhook credential.
+            error_class = type(exc).__name__
+            status_code = getattr(exc, "status_code", None)
+            if not isinstance(status_code, int):
+                status_code = None
+            logger.error(
+                "Slack delivery failed for key=%s error=%s status=%s",
+                lead.idempotency_key[:12],
+                error_class,
+                status_code,
+            )
             slack_delivery = SlackDeliveryResult(
                 status="error",
-                detail=str(exc),
+                detail=f"Slack delivery failed ({error_class}; status={status_code}).",
             )
 
         triage_summary: TriageSummary | None = None
